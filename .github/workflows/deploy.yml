@@ -25,6 +25,7 @@ jobs:
       - run: npm run build
         env:
           VITE_BACKEND_BASE_URL: ${{ secrets.VITE_BACKEND_BASE_URL }}
+          VITE_TRELLO_API_KEY: ${{ secrets.VITE_TRELLO_API_KEY }}
 
       - uses: peaceiris/actions-gh-pages@v4
         with:

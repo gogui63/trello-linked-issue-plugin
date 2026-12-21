@@ -1,7 +1,9 @@
-import { APP_AUTHOR, APP_NAME, DONE_COLUMNS_NAMES, ICON_URL } from './config';
-import { resolveLinkedCards } from './backendClient';
+import { DONE_COLUMNS_NAMES, ICON_URL, POWER_UP_OPTIONS } from './config';
+import { createBackendClient } from './backendClient';
+import { isAuthorized, tokenSource } from './restAuth';
 import { computeProgress, getRelationLabel, summarizeBadges } from './linkedCards';
 import { getLinks } from './trelloStorage';
+import type { LinkedCard } from './types';
 import './styles.css';
 
 function openManager(t: { popup: (options: Record<string, unknown>) => Promise<void> }): Promise<void> {
@@ -20,11 +22,32 @@ function openAuthorize(t: { popup: (options: Record<string, unknown>) => Promise
   });
 }
 
+// Trello refreshes badges often and for every card of the board: keep each card's progress for a
+// minute so that badges do not eat the member's backend rate limit.
+const PROGRESS_TTL_MS = 60_000;
+const PROGRESS_FAILURE_TTL_MS = 30_000;
+const progressCache = new Map<string, { expiresAt: number; progress: Promise<ReturnType<typeof computeProgress>> }>();
+
+function cachedProgress(t: any, childLinks: LinkedCard[]): Promise<ReturnType<typeof computeProgress>> {
+  const key = childLinks.map((link) => link.id).sort().join(',');
+  const hit = progressCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.progress;
+  const progress = createBackendClient(tokenSource(t))
+    .resolveLinkedCards(childLinks)
+    .then((resolved) => computeProgress(resolved, DONE_COLUMNS_NAMES));
+  progressCache.set(key, { expiresAt: Date.now() + PROGRESS_TTL_MS, progress });
+  // Failures (429 included) are kept briefly too, so that refreshes do not hammer a limited backend.
+  progress.catch(() => {
+    const entry = progressCache.get(key);
+    if (entry?.progress === progress) entry.expiresAt = Date.now() + PROGRESS_FAILURE_TTL_MS;
+  });
+  if (progressCache.size > 500) progressCache.delete(progressCache.keys().next().value!);
+  return progress;
+}
+
 window.TrelloPowerUp.initialize(
   {
-    'authorization-status': async (_t: any) => {
-      return { authorized: true };
-    },
+    'authorization-status': async (t: any) => ({ authorized: await isAuthorized(t).catch(() => false) }),
     'show-authorization': (t: any) => openAuthorize(t),
     'card-buttons': async (t: any) => [
       {
@@ -82,9 +105,9 @@ window.TrelloPowerUp.initialize(
       ];
 
       const childLinks = links.filter((link) => link.relation === 'parentOf');
-      if (childLinks.length > 0) {
+      if (childLinks.length > 0 && (await isAuthorized(t).catch(() => false))) {
         try {
-          const progress = computeProgress(await resolveLinkedCards(childLinks), DONE_COLUMNS_NAMES);
+          const progress = await cachedProgress(t, childLinks);
           if (progress) {
             badges.push({
               title: 'Avancement',
@@ -93,15 +116,12 @@ window.TrelloPowerUp.initialize(
             });
           }
         } catch {
-          // Backend indisponible : on n'affiche simplement pas l'avancement.
+          // Backend indisponible ou membre non autorisé : on n'affiche simplement pas l'avancement.
         }
       }
 
       return badges;
     },
   },
-  {
-    appName: APP_NAME,
-    appAuthor: APP_AUTHOR,
-  },
+  POWER_UP_OPTIONS,
 );

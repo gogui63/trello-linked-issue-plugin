@@ -63,11 +63,13 @@ plugin/
 │   ├── client.ts          # Point d'entrée : enregistrement des 6 capabilities Trello
 │   ├── popup.ts           # Modal d'ajout / suppression de liens
 │   ├── section.ts         # Section arrière de carte : liste des cartes liées résolues
-│   ├── authorize.ts       # Page d'autorisation (passive avec la clé admin)
-│   ├── backendClient.ts   # Client HTTP vers le backend (fetch avec credentials: include)
+│   ├── authorize.ts       # Popup d'autorisation Trello (capability show-authorization)
+│   ├── authPrompt.ts      # Invite « Autoriser Linked Cards » dans la section et le popup
+│   ├── restAuth.ts        # Token Trello du membre via t.getRestApi() (lecture seule, 30 jours)
+│   ├── backendClient.ts   # Client HTTP vers le backend (Authorization: Bearer <token du membre>)
 │   ├── linkedCards.ts     # Logique métier pure : relations, parsing, badges
 │   ├── trelloStorage.ts   # Accesseurs pluginData via le SDK Trello
-│   ├── config.ts          # Configuration runtime (VITE_BACKEND_BASE_URL)
+│   ├── config.ts          # Configuration de build (VITE_BACKEND_BASE_URL, VITE_TRELLO_API_KEY)
 │   ├── types.ts           # Types TypeScript partagés
 │   ├── dom.ts             # Utilitaires DOM (qs, clear, formatDate)
 │   └── styles.css         # Styles partagés
@@ -90,8 +92,8 @@ plugin/
 
 | Capability | Rôle |
 |------------|------|
-| `authorization-status` | Retourne toujours `{ authorized: true }` — auth gérée côté backend |
-| `show-authorization` | Popup de secours si le backend est inaccessible |
+| `authorization-status` | `{ authorized }` selon que le membre a autorisé Linked Cards (`t.getRestApi().isAuthorized()`) |
+| `show-authorization` | Popup « Autoriser Linked Cards » : `t.getRestApi().authorize({ scope: 'read', expiration: '30days' })` |
 | `card-buttons` | Bouton « Linked Cards » sur la carte |
 | `card-back-section` | Section arrière avec la liste des cartes liées résolues |
 | `card-badges` | Badge face avant : nombre de liens ou nombre de bloquants |
@@ -103,6 +105,8 @@ Le plugin ne fait **aucun appel direct à l'API Trello REST**. Il délègue au b
 
 - La résolution des cartes liées (nom, board, liste, statut actuel)
 - L'écriture et la suppression des liens réciproques sur les cartes cibles
+
+Chaque appel porte le token Trello du membre (`Authorization: Bearer …`) et la clé du Power-Up (`X-Trello-Key`). Le backend lit Trello avec ce token : un membre ne voit que les cartes qu'il peut lire, et seulement sur les tableaux du workspace Welyb. Sans autorisation, la section et le popup affichent un bouton « Autoriser Linked Cards ». Un token expiré ou révoqué (401) est oublié et l'autorisation est redemandée.
 
 Si `VITE_BACKEND_BASE_URL` est vide au build, les fonctionnalités de résolution sont dégradées : les liens s'affichent avec leur shortLink uniquement.
 
@@ -127,6 +131,7 @@ Créer un fichier `.env.local` à la racine du dossier `plugin/` :
 
 ```env
 VITE_BACKEND_BASE_URL=http://localhost:3000
+VITE_TRELLO_API_KEY=<clé API publique du Power-Up>
 ```
 
 ### Démarrer le serveur de développement
@@ -181,7 +186,8 @@ Le déploiement est automatisé via `.github/workflows/deploy.yml` : un push sur
 
    | Secret | Valeur |
    |--------|--------|
-   | `VITE_BACKEND_BASE_URL` | URL publique du backend (ex : `https://linked-cards.welyb.fr`) |
+   | `VITE_BACKEND_BASE_URL` | URL publique du backend (ex : `https://linked-cards.dev.welyb.fr`) |
+   | `VITE_TRELLO_API_KEY` | Clé API publique du Power-Up (identifiant, pas un secret) |
 
 5. Pousser sur `main` → le workflow build et publie automatiquement
 
@@ -202,7 +208,11 @@ https://gogui63.github.io/trello-plugin-linked-cards/
    https://gogui63.github.io/trello-plugin-linked-cards/
    ```
 4. Activer les capabilities : `card-badges`, `card-detail-badges`, `card-buttons`, `card-back-section`, `authorization-status`, `show-authorization`
-5. Récupérer l'**API Key** et générer un **Token** : les renseigner dans les secrets du backend
+5. Récupérer l'**API Key** du Power-Up :
+   - la renseigner dans `VITE_TRELLO_API_KEY` (plugin) et `TRELLO_API_KEY` (backend) ;
+   - ajouter `https://gogui63.github.io` à ses **Allowed origins**, sinon l'autorisation échoue.
+
+   Aucun token Trello n'est à générer pour le backend.
 
 ---
 
@@ -211,5 +221,6 @@ https://gogui63.github.io/trello-plugin-linked-cards/
 | Variable | Description | Requis |
 |----------|-------------|--------|
 | `VITE_BACKEND_BASE_URL` | URL de base du backend, sans slash final | Oui en production |
+| `VITE_TRELLO_API_KEY` | Clé API publique du Power-Up, requise par `t.getRestApi()` | Oui en production |
 
-Cette variable n'est pas un secret — elle est incluse dans le bundle JavaScript public.
+Ces variables ne sont pas des secrets : elles sont incluses dans le bundle JavaScript public. Le token du membre est conservé par Trello dans ses `pluginData` privés, jamais dans le bundle.

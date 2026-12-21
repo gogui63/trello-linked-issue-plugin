@@ -3,6 +3,7 @@ import {
   addOrReplaceLink,
   computeProgress,
   createReciprocalLink,
+  safeTrelloUrl,
   getInverseRelation,
   isDoneCard,
   normalizeLinks,
@@ -116,5 +117,18 @@ describe('progress', () => {
       child('parentOf', undefined, 'not-found'),
     ];
     expect(computeProgress(items, ['DONE'])).toEqual({ done: 1, total: 3, percent: 33 });
+  });
+});
+
+describe('safeTrelloUrl', () => {
+  it('keeps https Trello URLs', () => {
+    expect(safeTrelloUrl('https://trello.com/c/AAAAaaaa/1-x', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa/1-x');
+  });
+
+  it('replaces any other URL by the canonical card URL', () => {
+    expect(safeTrelloUrl('javascript:alert(1)', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa');
+    expect(safeTrelloUrl('https://trello.com.evil.example/c/x', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa');
+    expect(safeTrelloUrl('http://trello.com/c/x', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa');
+    expect(safeTrelloUrl(undefined, 'bad/../x')).toBe('https://trello.com/');
   });
 });

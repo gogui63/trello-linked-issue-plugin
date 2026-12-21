@@ -129,3 +129,19 @@ export function computeProgress(
   const done = children.filter((item) => isDoneCard(item, doneNames)).length;
   return { done, total: children.length, percent: Math.round((done / children.length) * 100) };
 }
+
+/**
+ * Only Trello URLs may become links in the UI: stored links (pluginData, backend) may hold anything,
+ * including javascript: URLs written before the backend validated its input.
+ */
+export function safeTrelloUrl(url: string | undefined, shortLink: string): string {
+  if (url) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && parsed.hostname === 'trello.com') return parsed.toString();
+    } catch {
+      // fall through to the canonical URL
+    }
+  }
+  return /^[A-Za-z0-9]{8}$/.test(shortLink) ? `https://trello.com/c/${shortLink}` : 'https://trello.com/';
+}

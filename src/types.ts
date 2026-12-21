@@ -48,6 +48,13 @@ export type BadgeSummary = {
   blocking: number;
 };
 
+export type TrelloRestApi = {
+  isAuthorized: () => Promise<boolean>;
+  getToken: () => Promise<string | null>;
+  authorize: (options: { scope: string; expiration: string }) => Promise<string>;
+  clearToken: () => Promise<void>;
+};
+
 export type TrelloPowerUpApi = {
   initialize: (capabilities: Record<string, unknown>, options?: Record<string, unknown>) => void;
   iframe: (options?: Record<string, unknown>) => TrelloIframe;
@@ -72,6 +79,7 @@ export type TrelloIframe = {
   sizeTo: (selector: string) => Promise<void>;
   render: (callback: () => Promise<void> | void) => void;
   signUrl: (url: string) => string;
+  getRestApi: () => TrelloRestApi;
 };
 
 declare global {
