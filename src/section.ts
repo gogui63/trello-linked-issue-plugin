@@ -3,9 +3,9 @@ import { renderAuthorizePrompt } from './authPrompt';
 import { createBackendClient } from './backendClient';
 import { clear, formatDate, qs } from './dom';
 import { isAuthorized, tokenSource } from './restAuth';
-import { computeProgress, createReciprocalLink, getRelationGroup, getRelationLabel, isDoneCard, safeTrelloUrl } from './linkedCards';
-import { getCurrentCardIdentity, getCurrentContext, getLinks, setLinks } from './trelloStorage';
-import type { LinkedCard, ResolvedLinkedCard } from './types';
+import { computeProgress, getRelationGroup, getRelationLabel, isDoneCard, safeTrelloUrl } from './linkedCards';
+import { getCurrentContext, readPendingLinks } from './trelloStorage';
+import type { CardLinks, ResolvedLinkedCard } from './types';
 import './styles.css';
 
 const t = window.TrelloPowerUp.iframe(POWER_UP_OPTIONS);
@@ -15,6 +15,7 @@ function statusText(item: ResolvedLinkedCard): string {
   if (item.error === 'unauthorized') return 'Autorisation requise';
   if (item.error === 'forbidden') return 'Accès refusé';
   if (item.error === 'not-found') return 'Carte introuvable';
+  if (item.error === 'pending') return "En attente d'import";
   if (item.error) return 'État indisponible';
   if (item.card?.closed) return 'Archivée';
   if (item.card?.due) {
@@ -37,12 +38,16 @@ function createCardRow(item: ResolvedLinkedCard): HTMLElement {
   const content = document.createElement('div');
   content.className = 'linked-main';
 
-  const title = document.createElement('a');
+  // A card the member cannot read comes without shortLink: a plain label, no link.
+  const reachable = Boolean(item.card || item.link.shortLink);
+  const title = document.createElement(reachable ? 'a' : 'span');
   title.className = 'linked-title';
-  title.href = safeTrelloUrl(item.card?.url || item.link.url, item.link.shortLink);
-  title.target = '_blank';
-  title.rel = 'noreferrer';
-  title.textContent = item.card?.name || item.link.shortLink;
+  if (title instanceof HTMLAnchorElement) {
+    title.href = safeTrelloUrl(item.card?.url || item.link.url, item.link.shortLink);
+    title.target = '_blank';
+    title.rel = 'noreferrer';
+  }
+  title.textContent = item.card?.name || item.link.shortLink || 'Carte inaccessible';
 
   const meta = document.createElement('div');
   meta.className = 'linked-meta';
@@ -62,40 +67,21 @@ function createCardRow(item: ResolvedLinkedCard): HTMLElement {
   return row;
 }
 
-const HEAL_INTERVAL_MS = 10 * 60_000;
-const lastFullHeal = new Map<string, number>();
-
-function shouldFullHeal(cardId: string): boolean {
-  const last = lastFullHeal.get(cardId) ?? Number(safeSessionGet(`linked-cards-heal-${cardId}`) ?? 0);
-  return Date.now() - last >= HEAL_INTERVAL_MS;
-}
-
-function markFullHeal(cardId: string): void {
-  const now = Date.now();
-  lastFullHeal.set(cardId, now);
-  try {
-    sessionStorage.setItem(`linked-cards-heal-${cardId}`, String(now));
-  } catch {
-    // Storage may be blocked in a third-party iframe: the in-memory map still throttles this iframe.
-  }
-}
-
-function safeSessionGet(key: string): string | null {
-  try {
-    return sessionStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
 // Render token: annule les renders concurrents (Trello peut invoquer t.render plusieurs fois
-// en parallèle, et le lazy-sync via t.set() en déclenche un supplémentaire).
+// en parallèle, et la mise à jour du cache via t.set() en déclenche un supplémentaire).
 let renderToken = 0;
 
 async function showAuthorizePrompt(status: HTMLElement, groups: HTMLElement): Promise<void> {
   status.textContent = '';
   renderAuthorizePrompt(groups, t, () => render());
   await t.sizeTo('#linked-section');
+}
+
+function backendErrorText(msg: string): string {
+  if (msg === 'missing-backend-url') return 'Backend non configuré. Impossible de rafraîchir les cartes liées.';
+  if (msg === 'forbidden-workspace') return 'Linked Cards est réservé aux membres du workspace Trello Welyb.';
+  if (msg === 'misconfigured') return 'Linked Cards est mal configuré (clé API Trello refusée par le backend). Prévenez l’équipe DevOps.';
+  return 'Impossible de rafraîchir les cartes liées depuis le backend.';
 }
 
 async function render(): Promise<void> {
@@ -113,103 +99,43 @@ async function render(): Promise<void> {
   }
 
   const { cardId } = await getCurrentContext(t);
+  if (!cardId) {
+    status.textContent = 'Carte introuvable.';
+    await t.sizeTo('#linked-section');
+    return;
+  }
 
-  let localLinks: LinkedCard[];
-  let dbLinksResult: LinkedCard[] | null;
+  // The backend is the source of truth: it also imports links older plugin versions only stored
+  // in this card's pluginData.
+  let cardLinks: CardLinks;
   try {
-    [localLinks, dbLinksResult] = await Promise.all([
-      getLinks(t),
-      cardId ? backend.fetchReciprocalLinks(cardId) : Promise.resolve<LinkedCard[]>([]),
-    ]);
+    cardLinks = await backend.getLinks(cardId, true);
   } catch (error) {
     if (myToken !== renderToken) return;
-    if (error instanceof Error && error.message === 'unauthorized') {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg === 'unauthorized') {
       await showAuthorizePrompt(status, groups);
       return;
     }
-    throw error;
+    status.textContent = backendErrorText(msg);
+    await t.sizeTo('#linked-section');
+    return;
   }
 
   if (myToken !== renderToken) return;
 
-  // dbLinksResult === null means the backend was unreachable; don't mutate local state in that case.
-  const backendReachable = dbLinksResult !== null;
-  const dbLinks = dbLinksResult ?? [];
+  const pending = await readPendingLinks(t, cardLinks);
+  if (myToken !== renderToken) return;
+  const resolved: ResolvedLinkedCard[] = [
+    ...cardLinks.links,
+    ...pending.map((link) => ({ link, error: 'pending' as const })),
+  ];
 
-  // Received-reciprocal links (reciprocal === true) are fully owned by the DB: always replace them
-  // with the current DB version. This handles both stale cleanup (source removed the link) and
-  // relation corrections (DB now has isBlockedBy but local still has the old wrong relation).
-  // Direct outbound links the user added (reciprocal !== true) are always kept and take precedence
-  // over any DB entry for the same card.
-  const directLocalLinks = backendReachable
-    ? localLinks.filter((l) => l.reciprocal !== true)
-    : localLinks;
-
-  const directLocalIds = new Set(directLocalLinks.map((l) => l.id));
-  const newFromDb = dbLinks.filter((l) => !directLocalIds.has(l.id));
-  const mergedLinks = [...directLocalLinks, ...newFromDb];
-
-  // Lazy-sync : écrit dans pluginData pour que les badges voient les liens réciproques.
-  // Only write if something actually changed (and backend was reachable so the merge is trustworthy).
-  if (backendReachable && (newFromDb.length > 0 || directLocalLinks.length !== localLinks.length)) {
-    setLinks(t, mergedLinks).catch(() => undefined);
-  }
-
-  // Self-heal: re-push every direct outbound link to the DB (idempotent upsert). This retries failed
-  // writes (reciprocal === false) and restores rows lost on the backend. It runs at most once per card
-  // every 10 minutes, whatever its outcome: a target that is gone or unreadable fails every time and
-  // must not turn each render into a burst of requests against the per-token rate limit.
-  const linksToPush = cardId && shouldFullHeal(cardId) ? directLocalLinks : [];
-  if (backendReachable && linksToPush.length > 0) {
-    const currentCard = await getCurrentCardIdentity(t);
-    if (myToken !== renderToken) return;
-    if (cardId) markFullHeal(cardId);
-    const pushResults = await Promise.all(
-      linksToPush.map(async (link) => {
-        const reciprocal = createReciprocalLink(link, currentCard);
-        const ok = await backend.writeReciprocalLink(link.id, reciprocal).catch(() => false);
-        return ok ? link.id : null;
-      }),
-    );
-    const pushedIds = new Set(pushResults.filter((id): id is string => id !== null));
-    const needsFlagClear = localLinks.some((l) => l.reciprocal === false && pushedIds.has(l.id));
-    if (needsFlagClear) {
-      const updatedLinks = localLinks.map((l) =>
-        l.reciprocal === false && pushedIds.has(l.id) ? ({ ...l, reciprocal: undefined } as LinkedCard) : l,
-      );
-      setLinks(t, updatedLinks).catch(() => undefined);
-    }
-  }
-
-  if (mergedLinks.length === 0) {
+  if (resolved.length === 0) {
     status.textContent = 'Aucune carte liée pour le moment.';
     await t.sizeTo('#linked-section');
     return;
   }
-
-  let resolved: ResolvedLinkedCard[];
-  try {
-    resolved = await backend.resolveLinkedCards(mergedLinks);
-  } catch (error) {
-    if (myToken !== renderToken) return;
-    if (error instanceof Error && error.message === 'unauthorized') {
-      await showAuthorizePrompt(status, groups);
-      return;
-    }
-    const msg = error instanceof Error ? error.message : '';
-    status.textContent =
-      msg === 'missing-backend-url'
-        ? 'Backend non configuré. Impossible de rafraîchir les cartes liées.'
-        : msg === 'forbidden-workspace'
-        ? 'Linked Cards est réservé aux membres du workspace Trello Welyb.'
-        : msg === 'misconfigured'
-        ? 'Linked Cards est mal configuré (clé API Trello refusée par le backend). Prévenez l’équipe DevOps.'
-        : 'Impossible de rafraîchir les cartes liées depuis le backend.';
-    await t.sizeTo('#linked-section');
-    return;
-  }
-
-  if (myToken !== renderToken) return;
 
   const byGroup = new Map<string, ResolvedLinkedCard[]>();
   resolved.forEach((item) => {

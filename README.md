@@ -35,23 +35,14 @@ Lorsqu'un lien est ajouté, un **lien réciproque** est automatiquement écrit s
 
 ### Stockage des données
 
-Les liens sont stockés dans le `pluginData` de la carte courante via le SDK Trello, sous la clé partagée `linkedCards` :
+Les liens sont stockés par le backend (table SQLite `links`, une ligne par paire de cartes) : c'est la source de vérité, lue et écrite par l'API `/api/v1`. Un lien ajouté depuis une carte apparaît aussitôt, avec la relation inverse, sur l'autre carte.
 
-```json
-[
-  {
-    "id": "abc123",
-    "shortLink": "abc123",
-    "url": "https://trello.com/c/abc123/ma-carte",
-    "relation": "blocks",
-    "createdAt": "2026-06-16T10:00:00.000Z",
-    "createdBy": "Prénom Nom",
-    "reciprocal": true
-  }
-]
-```
+Les versions antérieures stockaient les liens dans les `pluginData` de la carte (clé partagée `linkedCards`). Cette version ne fait que les lire :
+- le backend importe ces liens à la première ouverture de la carte ;
+- ceux qui attendent encore leur import s'affichent « En attente d'import » dans la section et peuvent être supprimés depuis le gestionnaire ;
+- les badges ne s'en servent plus : sans autorisation ou sans backend, la carte n'affiche pas de badge plutôt que des comptes périmés.
 
-Le stockage est limité à ~3 900 octets par carte (contrainte Trello). Le plugin vérifie cette limite avant d'écrire.
+Après un ajout ou une suppression, le plugin change la clé `linkedCardsRevision` (date) des deux cartes du lien, pour que Trello rafraîchisse leur section et leurs badges. Un membre qui ne peut pas écrire sur une carte n'y change pas la clé : le badge de cette carte se met alors à jour au rechargement du tableau.
 
 ---
 

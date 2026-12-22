@@ -3,25 +3,28 @@ import { renderAuthorizePrompt } from './authPrompt';
 import { createBackendClient } from './backendClient';
 import { clear, qs } from './dom';
 import { isAuthorized, tokenSource } from './restAuth';
-import {
-  RELATIONS,
-  addOrReplaceLink,
-  createReciprocalLink,
-  getRelationLabel,
-  parseCardIdentifier,
-  pluginDataSize,
-  removeLink,
-} from './linkedCards';
-import {
-  getCurrentCardIdentity,
-  getLinks,
-  setLinks,
-} from './trelloStorage';
-import type { LinkedCard, RelationKey, TrelloCardSummary } from './types';
+import { RELATIONS, getRelationLabel, parseCardIdentifier } from './linkedCards';
+import { getCurrentCardIdentity, readPendingLinks, touchLinks } from './trelloStorage';
+import type { CardLinks, RelationKey, TrelloCardSummary } from './types';
 import './styles.css';
 
 const t = window.TrelloPowerUp.iframe(POWER_UP_OPTIONS);
 const backend = createBackendClient(tokenSource(t));
+
+const MISCONFIGURED = 'Linked Cards est mal configuré (clé API Trello refusée par le backend). Prévenez l’équipe DevOps.';
+
+function errorText(error: unknown, action: string): string {
+  const msg = error instanceof Error ? error.message : '';
+  if (msg === 'unauthorized') return 'Autorisation Trello expirée : fermez puis rouvrez cette fenêtre pour autoriser Linked Cards.';
+  if (msg === 'misconfigured') return MISCONFIGURED;
+  if (msg === 'forbidden-workspace') return 'Linked Cards est réservé aux membres du workspace Trello Welyb.';
+  if (msg === 'forbidden') return 'Carte inaccessible : elle doit être sur un tableau du workspace Welyb que vous pouvez lire.';
+  if (msg === 'not-found') return "Carte introuvable. Vérifiez l'identifiant saisi.";
+  if (msg === 'missing-backend-url') return 'Backend non configuré.';
+  if (msg === 'self-link') return 'Une carte ne peut pas être liée à elle-même.';
+  if (msg === 'invalid-body' || msg === 'invalid-relation') return 'Carte ou relation invalide.';
+  return `Backend inaccessible : ${action} impossible pour le moment, réessayez plus tard.`;
+}
 
 function renderRelations(): void {
   const select = qs<HTMLSelectElement>('#relation');
@@ -34,10 +37,27 @@ function renderRelations(): void {
   });
 }
 
+/** Re-reads the links from the backend, refreshes the pluginData copy and the list. */
 async function renderExistingLinks(): Promise<void> {
   const container = qs<HTMLDivElement>('#existing-links');
   clear(container);
-  const links = await getLinks(t);
+  const { id: cardId } = await getCurrentCardIdentity(t);
+
+  let cardLinks: CardLinks;
+  try {
+    cardLinks = await backend.getLinks(cardId, true);
+  } catch (error) {
+    const failed = document.createElement('p');
+    failed.className = 'empty-state compact';
+    failed.textContent = errorText(error, 'lecture des liens');
+    container.appendChild(failed);
+    await t.sizeTo('#popup-content');
+    return;
+  }
+  // Links of older plugin versions not imported yet are listed too, so that they can be removed.
+  const pending = await readPendingLinks(t, cardLinks);
+  const links = [...cardLinks.links, ...pending.map((link) => ({ link, card: undefined }))];
+
   if (links.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'empty-state compact';
@@ -47,13 +67,7 @@ async function renderExistingLinks(): Promise<void> {
     return;
   }
 
-  const resolved = await backend.resolveLinkedCards(links).catch(() => []);
-  const namesById = new Map<string, string>();
-  resolved.forEach((item) => {
-    if (item.card?.name) namesById.set(item.link.id, item.card.name);
-  });
-
-  links.forEach((link) => {
+  links.forEach(({ link, card }) => {
     const row = document.createElement('div');
     row.className = 'existing-row';
 
@@ -61,7 +75,7 @@ async function renderExistingLinks(): Promise<void> {
     const title = document.createElement('strong');
     title.textContent = getRelationLabel(link.relation);
     const cardName = document.createElement('span');
-    cardName.textContent = namesById.get(link.id) ?? link.shortLink;
+    cardName.textContent = card?.name ?? (link.shortLink || 'Carte inaccessible');
     text.append(title, document.createElement('br'), cardName);
 
     const remove = document.createElement('button');
@@ -71,19 +85,17 @@ async function renderExistingLinks(): Promise<void> {
     remove.addEventListener('click', async () => {
       const message = qs<HTMLParagraphElement>('#form-message');
       message.textContent = '';
-      const failure = await removeOnBackend(link);
-      // Keep the link when the backend could not delete it, so the member can retry from here:
-      // a received link (reciprocal: true) would come back anyway, and a direct one removed only
-      // locally would leave its inverse on the other card with nothing left to click. Only a
-      // definitive refusal on a direct link lets the local removal go ahead.
-      if (failure && (link.reciprocal === true || failure.kind !== 'forbidden')) {
-        message.textContent = failure.message;
+      remove.disabled = true;
+      try {
+        // One deletion removes the link for both cards.
+        await backend.deleteLink(cardId, link.id);
+        // Re-renders the section and the badges of both cards (a member without write access cannot).
+        touchLinks(t).catch(() => undefined);
+        touchLinks(t, link.id).catch(() => undefined);
+      } catch (error) {
+        message.textContent = errorText(error, 'suppression');
+        remove.disabled = false;
         return;
-      }
-      const currentLinks = await getLinks(t);
-      await setLinks(t, removeLink(currentLinks, link.id));
-      if (failure) {
-        message.textContent = `Lien supprimé sur cette carte, mais la carte liée le garde encore. ${failure.message}`;
       }
       await renderExistingLinks();
     });
@@ -94,37 +106,8 @@ async function renderExistingLinks(): Promise<void> {
   await t.sizeTo('#popup-content');
 }
 
-async function tryWriteReciprocal(targetId: string, reciprocal: LinkedCard): Promise<boolean> {
-  return backend.writeReciprocalLink(targetId, reciprocal);
-}
-
-/** Returns why the backend kept the link, or null once it no longer holds it. */
-async function removeOnBackend(
-  link: LinkedCard,
-): Promise<{ kind: 'unauthorized' | 'forbidden' | 'unavailable'; message: string } | null> {
-  try {
-    const currentCard = await getCurrentCardIdentity(t);
-    await backend.removeReciprocalLink(link.id, currentCard.id);
-    return null;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : '';
-    if (msg === 'not-found') return null;
-    if (msg === 'unauthorized') {
-      return {
-        kind: 'unauthorized',
-        message: 'Autorisation Trello expirée : fermez puis rouvrez cette fenêtre pour autoriser Linked Cards.',
-      };
-    }
-    if (msg === 'misconfigured') return { kind: 'unavailable', message: 'Linked Cards est mal configuré (clé API Trello refusée par le backend). Prévenez l’équipe DevOps.' };
-    if (msg === 'forbidden-workspace') {
-      return { kind: 'unavailable', message: 'Linked Cards est réservé aux membres du workspace Trello Welyb.' };
-    }
-    if (msg === 'forbidden') {
-      return { kind: 'forbidden', message: 'Suppression refusée par le backend : carte inaccessible avec votre compte Trello.' };
-    }
-    return { kind: 'unavailable', message: 'Backend inaccessible : le lien est conservé, réessayez plus tard.' };
-  }
-}
+/** Second click on "Ajouter" with the same card and relation replaces an existing relation. */
+let pendingReplace: string | null = null;
 
 async function addLink(): Promise<void> {
   const message = qs<HTMLParagraphElement>('#form-message');
@@ -138,41 +121,28 @@ async function addLink(): Promise<void> {
     return;
   }
 
-  const currentCard = await getCurrentCardIdentity(t);
-  const targetCard = await backend.findCardByShortLink(parsed.shortLink);
-  if (targetCard.id === currentCard.id) {
-    message.textContent = 'Une carte ne peut pas être liée à elle-même.';
+  const relation = relationSelect.value as RelationKey;
+  const { id: cardId } = await getCurrentCardIdentity(t);
+  const attempt = `${parsed.shortLink}:${relation}`;
+  const replace = pendingReplace === attempt;
+  pendingReplace = null;
+
+  const { outcome, link } = await backend.putLink(cardId, parsed.shortLink, relation, replace);
+  if (outcome === 'conflict') {
+    pendingReplace = attempt;
+    message.textContent =
+      `Ces cartes sont déjà liées (« ${getRelationLabel(link.link.relation)} »). ` +
+      `Cliquez de nouveau sur Ajouter pour remplacer par « ${getRelationLabel(relation)} ».`;
     return;
   }
-
-  const member = await t.member('fullName').catch(() => ({ fullName: undefined }));
-  const link: LinkedCard = {
-    id: targetCard.id,
-    shortLink: targetCard.shortLink || parsed.shortLink,
-    url: targetCard.url || targetCard.shortUrl || parsed.url || `https://trello.com/c/${parsed.shortLink}`,
-    relation: relationSelect.value as RelationKey,
-    createdAt: new Date().toISOString(),
-    createdBy: typeof member.fullName === 'string' ? member.fullName : undefined,
-  };
-
-  const currentLinks = await getLinks(t);
-  const nextLinks = addOrReplaceLink(currentLinks, link);
-  if (pluginDataSize(nextLinks) > 3900) {
-    message.textContent = 'Trop de liens sur cette carte pour le stockage Trello.';
-    return;
-  }
-
-  const reciprocal = createReciprocalLink(link, currentCard);
-  const reciprocalWritten = await tryWriteReciprocal(targetCard.id, reciprocal);
-  // Don't mark the link as reciprocal:true — that flag is reserved for links received FROM other cards
-  // via lazy-sync in section.ts. Only flag failed writes (reciprocal:false) for later retry.
-  const storedLink: LinkedCard = reciprocalWritten ? link : { ...link, reciprocal: false };
-  await setLinks(t, addOrReplaceLink(currentLinks, storedLink));
 
   input.value = '';
-  message.textContent = reciprocalWritten
-    ? 'Lien ajouté sur les deux cartes.'
-    : "Lien ajouté ici. Le lien réciproque n'a pas pu être écrit.";
+  if (outcome !== 'unchanged') {
+    touchLinks(t).catch(() => undefined);
+    touchLinks(t, link.link.id).catch(() => undefined);
+  }
+  message.textContent =
+    outcome === 'created' ? 'Lien ajouté sur les deux cartes.' : outcome === 'replaced' ? 'Relation remplacée.' : 'Ce lien existait déjà.';
   await renderExistingLinks();
 }
 
@@ -260,26 +230,17 @@ t.render(async () => {
   const suggestionsEl = qs<HTMLDivElement>('#card-suggestions');
   setupAutocomplete(input, suggestionsEl);
 
-  qs<HTMLButtonElement>('#add-link').addEventListener('click', () => {
-    addLink().catch((error) => {
-      const msg = error instanceof Error ? error.message : '';
-      qs<HTMLParagraphElement>('#form-message').textContent =
-        msg === 'not-found'
-          ? "Carte introuvable. Vérifiez l'identifiant saisi."
-          : msg === 'forbidden-workspace'
-          ? 'Linked Cards est réservé aux membres du workspace Trello Welyb.'
-          : msg === 'misconfigured'
-          ? 'Linked Cards est mal configuré (clé API Trello refusée par le backend). Prévenez l’équipe DevOps.'
-          : msg === 'forbidden'
-          ? "Carte inaccessible : elle doit être sur un tableau du workspace Welyb que vous pouvez lire."
-          : msg === 'unauthorized'
-          ? 'Autorisation Trello expirée : fermez puis rouvrez cette fenêtre pour autoriser Linked Cards.'
-          : msg === 'missing-backend-url'
-          ? 'Backend non configuré dans ce plugin.'
-          : msg === 'network'
-          ? 'Backend inaccessible. Réessayez plus tard.'
-          : "Impossible d'ajouter ce lien.";
-    });
+  const addButton = qs<HTMLButtonElement>('#add-link');
+  addButton.addEventListener('click', () => {
+    // One request at a time: a double click must not send two writes.
+    addButton.disabled = true;
+    addLink()
+      .catch((error) => {
+        qs<HTMLParagraphElement>('#form-message').textContent = errorText(error, 'ajout du lien');
+      })
+      .finally(() => {
+        addButton.disabled = false;
+      });
   });
   await renderExistingLinks();
 });

@@ -19,6 +19,10 @@ export const RELATIONS: Array<{
 
 const relationByKey = new Map(RELATIONS.map((relation) => [relation.key, relation]));
 
+export function isRelationKey(value: unknown): value is RelationKey {
+  return typeof value === 'string' && relationByKey.has(value as RelationKey);
+}
+
 export function getRelationLabel(key: RelationKey): string {
   return relationByKey.get(key)?.label ?? key;
 }
@@ -69,27 +73,6 @@ export function parseCardIdentifier(input: string): { shortLink: string; url?: s
   return null;
 }
 
-export function addOrReplaceLink(links: LinkedCard[], nextLink: LinkedCard): LinkedCard[] {
-  const filtered = links.filter((link) => link.id !== nextLink.id && link.shortLink !== nextLink.shortLink);
-  return [...filtered, nextLink];
-}
-
-export function removeLink(links: LinkedCard[], cardIdOrShortLink: string): LinkedCard[] {
-  return links.filter((link) => link.id !== cardIdOrShortLink && link.shortLink !== cardIdOrShortLink);
-}
-
-export function createReciprocalLink(source: LinkedCard, sourceCard: { id: string; shortLink: string; url: string }): LinkedCard {
-  return {
-    id: sourceCard.id,
-    shortLink: sourceCard.shortLink,
-    url: sourceCard.url,
-    relation: getInverseRelation(source.relation),
-    createdAt: source.createdAt,
-    createdBy: source.createdBy,
-    reciprocal: true,
-  };
-}
-
 export function summarizeBadges(links: LinkedCard[]): BadgeSummary {
   return links.reduce(
     (summary, link) => {
@@ -104,10 +87,6 @@ export function summarizeBadges(links: LinkedCard[]): BadgeSummary {
     },
     { total: 0, blockers: 0, blocking: 0 },
   );
-}
-
-export function pluginDataSize(links: LinkedCard[]): number {
-  return JSON.stringify(links).length;
 }
 
 export function isDoneCard(item: ResolvedLinkedCard, doneNames: string[]): boolean {

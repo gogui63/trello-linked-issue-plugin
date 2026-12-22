@@ -1,15 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
-  addOrReplaceLink,
   computeProgress,
-  createReciprocalLink,
   safeTrelloUrl,
   getInverseRelation,
   isDoneCard,
   normalizeLinks,
   parseCardIdentifier,
-  pluginDataSize,
-  removeLink,
   summarizeBadges,
 } from '../src/linkedCards';
 import type { LinkedCard, ResolvedLinkedCard } from '../src/types';
@@ -31,17 +27,6 @@ describe('linked card relations', () => {
     expect(getInverseRelation('relatesTo')).toBe('relatesTo');
   });
 
-  it('creates reciprocal links from the source relation', () => {
-    const reciprocal = createReciprocalLink(baseLink, {
-      id: 'source-1',
-      shortLink: 'src123',
-      url: 'https://trello.com/c/src123/source',
-    });
-
-    expect(reciprocal.id).toBe('source-1');
-    expect(reciprocal.relation).toBe('isBlockedBy');
-    expect(reciprocal.reciprocal).toBe(true);
-  });
 });
 
 describe('card identifier parsing', () => {
@@ -66,16 +51,6 @@ describe('pluginData link collection', () => {
     expect(normalizeLinks([baseLink, { id: 'bad' }, null])).toEqual([baseLink]);
   });
 
-  it('adds links without duplicates by id or shortLink', () => {
-    const next = { ...baseLink, relation: 'relatesTo' as const };
-    expect(addOrReplaceLink([baseLink], next)).toEqual([next]);
-  });
-
-  it('removes links by id or shortLink', () => {
-    expect(removeLink([baseLink], 'abc123')).toEqual([]);
-    expect(removeLink([baseLink], 'card-1')).toEqual([]);
-  });
-
   it('summarizes badge counts', () => {
     expect(summarizeBadges([baseLink, { ...baseLink, id: '2', shortLink: 'def456', relation: 'isBlockedBy' }])).toEqual({
       total: 2,
@@ -84,9 +59,6 @@ describe('pluginData link collection', () => {
     });
   });
 
-  it('computes compact storage size', () => {
-    expect(pluginDataSize([baseLink])).toBeGreaterThan(50);
-  });
 });
 
 describe('progress', () => {
@@ -130,5 +102,44 @@ describe('safeTrelloUrl', () => {
     expect(safeTrelloUrl('https://trello.com.evil.example/c/x', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa');
     expect(safeTrelloUrl('http://trello.com/c/x', 'AAAAaaaa')).toBe('https://trello.com/c/AAAAaaaa');
     expect(safeTrelloUrl(undefined, 'bad/../x')).toBe('https://trello.com/');
+  });
+});
+
+describe('pendingLegacyLinks', async () => {
+  const { pendingLegacyLinks } = await import('../src/trelloStorage');
+  const hex = (n: string) => n.padStart(24, '0');
+  const legacy = (id: string, createdAt = '2026-01-01T00:00:00.000Z', extra = {}) => ({
+    id: hex(id), shortLink: 'EEEEeeee', url: 'x', relation: 'blocks' as const, createdAt, ...extra,
+  });
+  const listed = (id: string) => ({ link: { ...legacy(id), shortLink: '' } });
+  const ids = (links: Array<{ id: string }>) => links.map((link) => link.id.replace(/^0+/, ''));
+
+  it('keeps direct entries the backend neither lists nor deleted since', () => {
+    const pending = pendingLegacyLinks(
+      [
+        legacy('c1'), // deleted after its creation: gone
+        legacy('c2', '2026-03-01T00:00:00.000Z'), // re-created after the deletion: pending
+        legacy('c3', undefined, { reciprocal: true }), // received: the other card holds it
+        legacy('c4', '2099-01-01T00:00:00.000Z'), // date ahead, ignored like the backend: gone
+        legacy('c5'), // never deleted: pending
+        legacy('c9', '2026-03-01T00:00:00Z'), // this copy was imported then deleted: gone, despite its date
+        legacy('C6'), // listed by the backend (ids compared without case): imported
+        legacy('c7', undefined, { shortLink: '' }), // malformed: never imported, never pending
+        { ...legacy('c8'), id: 'not-an-id' }, // malformed id
+        legacy('cc'), // the card itself
+        legacy('c5'), // duplicate
+      ],
+      {
+        links: [listed('c6')],
+        deletions: [
+          { id: hex('c1'), deletedAt: '2026-02-01T00:00:00.000Z' },
+          { id: hex('c2'), deletedAt: '2026-02-01T00:00:00.000Z' },
+          { id: hex('c4'), deletedAt: '2026-02-01T00:00:00.000Z' },
+          { id: hex('c9'), deletedAt: '2026-02-01T00:00:00.000Z', copies: ['2026-03-01T00:00:00.000Z'] },
+        ],
+      },
+      hex('cc'),
+    );
+    expect(ids(pending)).toEqual(['c2', 'c5']);
   });
 });

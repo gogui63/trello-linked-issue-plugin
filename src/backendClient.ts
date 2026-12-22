@@ -1,6 +1,6 @@
 import { BACKEND_BASE_URL, TRELLO_API_KEY } from './config';
 import type { TokenSource } from './restAuth';
-import type { LinkedCard, ResolvedLinkedCard, TrelloCardSummary } from './types';
+import type { BadgeSummary, CardLinks, Deletion, RelationKey, ResolvedLinkedCard, TrelloCardSummary } from './types';
 
 function requireBackendUrl(): string {
   if (!BACKEND_BASE_URL) {
@@ -11,7 +11,9 @@ function requireBackendUrl(): string {
 
 /** Calls the backend on behalf of the current member, with their own Trello token. */
 export function createBackendClient(tokens: TokenSource) {
-  async function backendFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  async function backendFetch<T>(path: string, options?: RequestInit): Promise<T>;
+  async function backendFetch<T>(path: string, options: RequestInit, allowed: number[]): Promise<{ status: number; body: T }>;
+  async function backendFetch<T>(path: string, options: RequestInit = {}, allowed?: number[]): Promise<unknown> {
     const baseUrl = requireBackendUrl();
     const token = await tokens.getToken();
     if (!token) throw new Error('unauthorized');
@@ -28,8 +30,11 @@ export function createBackendClient(tokens: TokenSource) {
       },
     });
 
+    if (allowed?.includes(response.status)) {
+      return { status: response.status, body: (await response.json()) as T };
+    }
     if (!response.ok) {
-      const code = (response.status === 401 || response.status === 403)
+      const code = (response.status === 400 || response.status === 401 || response.status === 403)
         ? ((await response.json().catch(() => null)) as { error?: { code?: string } } | null)?.error?.code
         : undefined;
       if (response.status === 401) {
@@ -44,64 +49,100 @@ export function createBackendClient(tokens: TokenSource) {
       if (response.status === 403) {
         throw new Error(code === 'forbidden-workspace' ? 'forbidden-workspace' : 'forbidden');
       }
+      if (response.status === 400) throw new Error(code ?? 'invalid-body');
       if (response.status === 404) throw new Error('not-found');
       throw new Error('network');
     }
 
-    return response.json() as Promise<T>;
+    const body = response.status === 204 ? undefined : ((await response.json()) as T);
+    return allowed ? { status: response.status, body } : body;
   }
 
   return {
-    findCardByShortLink(shortLink: string): Promise<TrelloCardSummary> {
-      return backendFetch<TrelloCardSummary>(`/api/cards/${encodeURIComponent(shortLink)}`);
-    },
-
-    searchCards(query: string): Promise<TrelloCardSummary[]> {
-      return backendFetch<TrelloCardSummary[]>(`/api/cards/search?q=${encodeURIComponent(query)}`);
-    },
-
-    async resolveLinkedCards(links: LinkedCard[]): Promise<ResolvedLinkedCard[]> {
-      if (links.length === 0) return [];
-      return backendFetch<ResolvedLinkedCard[]>('/api/cards/resolve-linked', {
-        method: 'POST',
-        body: JSON.stringify({ links }),
-      });
-    },
-
-    /** false when the write failed; throws 'unauthorized' so that the member can authorize again. */
-    async writeReciprocalLink(targetCardId: string, link: LinkedCard): Promise<boolean> {
-      try {
-        await backendFetch<{ ok: true }>('/api/links/reciprocal', {
-          method: 'POST',
-          body: JSON.stringify({ targetCardId, link }),
-        });
-        return true;
-      } catch (error) {
-        if (error instanceof Error && error.message === 'unauthorized') throw error;
-        return false;
-      }
-    },
-
-    async removeReciprocalLink(targetCardId: string, sourceCardId: string): Promise<void> {
-      await backendFetch<{ ok: true }>('/api/links/reciprocal', {
-        method: 'DELETE',
-        body: JSON.stringify({ targetCardId, sourceCardId }),
-      });
+    async searchCards(query: string): Promise<TrelloCardSummary[]> {
+      const res = await backendFetch<{ cards: TrelloCardSummary[] }>(`/api/v1/cards/search?q=${encodeURIComponent(query)}`);
+      return res.cards ?? [];
     },
 
     /**
-     * null when the backend could not be reached or refused the card.
-     * Throws 'unauthorized' so that the caller can ask the member to authorize again.
+     * Links of the card from the backend (source of truth), with the state of each linked card, and
+     * the cards whose link with this one was deleted (to drop stale copies).
      */
-    async fetchReciprocalLinks(cardId: string): Promise<LinkedCard[] | null> {
-      try {
-        const res = await backendFetch<{ links: LinkedCard[] }>(`/api/links/card/${encodeURIComponent(cardId)}`);
-        return res.links ?? [];
-      } catch (error) {
-        if (error instanceof Error && error.message === 'unauthorized') throw error;
-        return null;
-      }
+    async getLinks(cardId: string, resolve = true, relation?: RelationKey): Promise<CardLinks> {
+      const query = new URLSearchParams();
+      if (resolve) query.set('resolve', 'true');
+      if (relation) query.set('relation', relation);
+      const qs = query.toString();
+      const res = await backendFetch<{ links: ApiLink[]; deletions?: Deletion[] }>(
+        `/api/v1/cards/${encodeURIComponent(cardId)}/links${qs ? `?${qs}` : ''}`,
+      );
+      return { links: (res.links ?? []).map(toResolved), deletions: res.deletions ?? [] };
     },
+
+    /**
+     * Creates the link. 'conflict' when another relation links the two cards (send replace to
+     * change it): the existing relation comes back in `link`.
+     */
+    async putLink(
+      cardId: string,
+      targetRef: string,
+      relation: RelationKey,
+      replace = false,
+    ): Promise<{ outcome: 'created' | 'unchanged' | 'replaced' | 'conflict'; link: ResolvedLinkedCard }> {
+      const res = await backendFetch<{ link: ApiLink; created?: boolean; replaced?: boolean }>(
+        `/api/v1/cards/${encodeURIComponent(cardId)}/links/${encodeURIComponent(targetRef)}${replace ? '?replace=true' : ''}`,
+        { method: 'PUT', body: JSON.stringify({ relation }) },
+        [409],
+      );
+      const outcome = res.status === 409 ? 'conflict' : res.body.created ? 'created' : res.body.replaced ? 'replaced' : 'unchanged';
+      return { outcome, link: toResolved(res.body.link) };
+    },
+
+    /** Idempotent: succeeds when the link was already gone. */
+    async deleteLink(cardId: string, targetRef: string): Promise<void> {
+      await backendFetch<void>(`/api/v1/cards/${encodeURIComponent(cardId)}/links/${encodeURIComponent(targetRef)}`, {
+        method: 'DELETE',
+      });
+    },
+
+    /** Link counts of the open cards of a board, keyed by card id. */
+    async boardSummary(boardId: string): Promise<Record<string, BadgeSummary & { children: number }>> {
+      const res = await backendFetch<{ cards: Record<string, BadgeSummary & { children: number }> }>(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/links/summary`,
+      );
+      return res.cards ?? {};
+    },
+  };
+}
+
+/** A link as /api/v1 returns it, seen from the card asked for. */
+type ApiLink = {
+  target: { id: string; shortLink: string | null; url: string | null };
+  relation: RelationKey;
+  createdAt: string;
+  createdBy: { id: string | null; fullName: string | null } | null;
+  card?: TrelloCardSummary | null;
+  boardName?: string | null;
+  listName?: string | null;
+  error?: ResolvedLinkedCard['error'] | null;
+};
+
+/** Maps an API link to the shape the section and the badges render. */
+export function toResolved(link: ApiLink): ResolvedLinkedCard {
+  const shortLink = link.target.shortLink ?? '';
+  return {
+    link: {
+      id: link.target.id,
+      shortLink,
+      url: link.target.url ?? (shortLink ? `https://trello.com/c/${shortLink}` : ''),
+      relation: link.relation,
+      createdAt: link.createdAt,
+      ...(link.createdBy?.fullName ? { createdBy: link.createdBy.fullName } : {}),
+    },
+    ...(link.card ? { card: link.card } : {}),
+    ...(link.boardName ? { boardName: link.boardName } : {}),
+    ...(link.listName ? { listName: link.listName } : {}),
+    ...(link.error ? { error: link.error } : {}),
   };
 }
 

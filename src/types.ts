@@ -16,6 +16,7 @@ export type LinkedCard = {
   relation: RelationKey;
   createdAt: string;
   createdBy?: string;
+  /** Written by plugin versions before the v1 API; ignored now. */
   reciprocal?: boolean;
 };
 
@@ -39,8 +40,17 @@ export type ResolvedLinkedCard = {
   card?: TrelloCardSummary;
   boardName?: string;
   listName?: string;
-  error?: 'unauthorized' | 'not-found' | 'forbidden' | 'network' | 'unknown';
+  /** pending: link of an older plugin version, not imported by the backend yet. */
+  error?: 'unauthorized' | 'not-found' | 'forbidden' | 'network' | 'unknown' | 'pending';
 };
+
+/**
+ * A card whose link with the card asked for was deleted, when, and the dates of the older plugins'
+ * copies of that link already seen by the backend (never imported again).
+ */
+export type Deletion = { id: string; deletedAt: string; copies?: string[] };
+
+export type CardLinks = { links: ResolvedLinkedCard[]; deletions: Deletion[] };
 
 export type BadgeSummary = {
   total: number;
